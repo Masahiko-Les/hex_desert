@@ -1,0 +1,17 @@
+node_modules/
+.next/
+.next-emulator/
+out/
+coverage/
+test-results/
+test-results-firebase/
+.env*
+!.env.example
+*.tsbuildinfo
+data/
+.DS_Store
+*-debug.log
+.firebase/
+.vercel/
+emulator-data/
+playwright-report/

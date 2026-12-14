@@ -1,0 +1,10 @@
+{
+  "indexes": [
+    { "collectionGroup": "messages", "queryScope": "COLLECTION_GROUP", "fields": [{ "fieldPath": "worldId", "order": "ASCENDING" }, { "fieldPath": "scope", "order": "ASCENDING" }] },
+    { "collectionGroup": "reports", "queryScope": "COLLECTION", "fields": [{ "fieldPath": "status", "order": "ASCENDING" }, { "fieldPath": "createdAt", "order": "DESCENDING" }] }
+  ],
+  "fieldOverrides": [
+    { "collectionGroup": "requests", "fieldPath": "expiresAt", "ttl": true, "indexes": [] },
+    { "collectionGroup": "privateTiles", "fieldPath": "messages", "indexes": [] }
+  ]
+}

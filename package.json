@@ -1,0 +1,47 @@
+{
+  "name": "sabaku-garden-of-kindness",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=22" },
+  "scripts": {
+    "dev": "next dev --hostname 0.0.0.0",
+    "build": "next build",
+    "start": "next start --hostname 0.0.0.0",
+    "lint": "eslint .",
+    "typecheck": "tsc --noEmit",
+    "test": "node --import tsx --test tests/*.test.ts",
+    "test:e2e": "playwright test",
+    "init:demo": "node --import tsx scripts/initialize-world.ts",
+    "emulators": "firebase emulators:start --project demo-sabaku --only auth,firestore --export-on-exit emulator-data",
+    "dev:emulator": "node scripts/emulator-env.mjs next dev --hostname 127.0.0.1 --port 3001",
+    "world:init": "node --env-file-if-exists=.env.local --conditions=react-server --import tsx scripts/initialize-firestore.ts",
+    "world:init:emulator": "node scripts/emulator-env.mjs npm run world:init",
+    "world:archive": "node --env-file-if-exists=.env.local --conditions=react-server --import tsx scripts/archive-world.ts",
+    "admin:set": "node --env-file-if-exists=.env.local --conditions=react-server --import tsx scripts/set-admin.ts",
+    "test:integration": "node scripts/emulator-env.mjs node --conditions=react-server --import tsx --test tests/integration/*.test.ts",
+    "test:e2e:firebase": "node scripts/emulator-env.mjs playwright test --config playwright.firebase.config.ts"
+  },
+  "dependencies": {
+    "firebase": "^13.5.0",
+    "firebase-admin": "^14.6.0",
+    "next": "^16.0.0",
+    "react": "^19.2.0",
+    "react-dom": "^19.2.0",
+    "server-only": "^0.0.1"
+  },
+  "devDependencies": {
+    "@firebase/rules-unit-testing": "^6.0.0",
+    "@playwright/test": "^1.66.0",
+    "@tailwindcss/postcss": "^4.1.0",
+    "@types/node": "^24.0.0",
+    "@types/react": "^19.2.0",
+    "@types/react-dom": "^19.2.0",
+    "eslint": "^9.0.0",
+    "eslint-config-next": "^16.0.0",
+    "firebase-tools": "^15.39.0",
+    "tailwindcss": "^4.1.0",
+    "tsx": "^4.20.0",
+    "typescript": "^5.9.0"
+  }
+}

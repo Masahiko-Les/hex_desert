@@ -1,0 +1,123 @@
+import { strict as assert } from "node:assert";
+import { randomUUID } from "node:crypto";
+import { readFile } from "node:fs/promises";
+import { after, before, test } from "node:test";
+import { assertFails, assertSucceeds, initializeTestEnvironment, type RulesTestEnvironment } from "@firebase/rules-unit-testing";
+import { collectionGroup, doc, getDoc, getDocs, query, setDoc, where } from "firebase/firestore";
+import { adminServices } from "../../src/lib/server/admin";
+import { executeCommand, type Command } from "../../src/lib/server/commands";
+import { initializeWorld } from "../../scripts/initialize-firestore";
+
+let env: RulesTestEnvironment;
+const { db } = adminServices();
+const actor = (uid: string, admin = false) => ({ uid, admin });
+const command = (type: Command["type"], tileId: string, extra: Partial<Command> = {}) => ({ type, tileId, requestId: randomUUID(), worldId: "world-integration", ...extra });
+before(async () => {
+  env = await initializeTestEnvironment({ projectId: "demo-sabaku", firestore: { host: "127.0.0.1", port: 18080, rules: await readFile("firestore.rules", "utf8") } });
+  await env.clearFirestore();
+  await initializeWorld("world-integration", "検証用の大地");
+  process.env.EMULATOR_POST_COOLDOWN_MS = "0";
+});
+after(async () => { await env?.clearFirestore(); await env?.cleanup(); });
+
+test("atomic competing seeds allow one owner, public UID separation, duplicate requests are idempotent", async () => {
+  const seedA = command("seed", "tile-001", { text: "Aの思い" });
+  const seedB = command("seed", "tile-001", { text: "Bの思い" });
+  const outcomes = await Promise.allSettled([executeCommand(db, actor("alice"), seedA), executeCommand(db, actor("bob"), seedB)]);
+  assert.equal(outcomes.filter(result => result.status === "fulfilled").length, 1);
+  const owner = (await db.doc("worlds/world-integration/privateTiles/tile-001").get()).get("authorUid");
+  const seed = owner === "alice" ? seedA : seedB;
+  await executeCommand(db, actor(owner), seed);
+  assert.equal((await db.doc("worlds/world-integration").get()).get("seeds"), 1);
+  const publicData = (await db.doc("worlds/world-integration/tiles/tile-001").get()).data()!;
+  assert.equal("authorUid" in publicData, false);
+  assert.equal((await db.doc("worlds/world-integration/privateTiles/tile-001").get()).get("updatedAt").constructor.name, "Timestamp");
+});
+test("concurrent encouragement, ownership, private notifications, thanks, reload and delete consistency", async () => {
+  await executeCommand(db, actor("alice"), command("seed", "tile-002", { text: "庭をつくりたい" }));
+  await assert.rejects(executeCommand(db, actor("alice"), command("message", "tile-002", { text: "自分への応援" })));
+  const first = command("message", "tile-002", { text: "応援しています" });
+  const second = command("message", "tile-002", { text: "ゆっくり育てましょう" });
+  await Promise.all([executeCommand(db, actor("bob"), first), executeCommand(db, actor("carol"), second)]);
+  await executeCommand(db, actor("bob"), first);
+  assert.equal((await db.doc("worlds/world-integration/tiles/tile-002").get()).get("messageCount"), 2);
+  await assert.rejects(executeCommand(db, actor("bob"), command("thanks", "tile-002", { messageId: first.requestId, text: "他人から感謝" })));
+  await executeCommand(db, actor("alice"), command("thanks", "tile-002", { messageId: first.requestId, text: "ありがとう" }));
+  assert.equal((await db.doc("worlds/world-integration/tiles/tile-002").get()).get("stage"), 3);
+  assert.equal((await db.doc(`users/bob/notifications/thanks-${first.requestId}`).get()).get("isRead"), false);
+  await executeCommand(db, actor("bob"), command("readNotification", "tile-002", { notificationId: `thanks-${first.requestId}` }));
+  assert.equal((await db.doc(`users/bob/notifications/thanks-${first.requestId}`).get()).get("isRead"), true);
+  const alice = env.authenticatedContext("alice").firestore();
+  const bob = env.authenticatedContext("bob").firestore();
+  await assertSucceeds(getDoc(doc(alice, `users/alice/notifications/${first.requestId}`)));
+  await assertFails(getDoc(doc(bob, `users/alice/notifications/${first.requestId}`)));
+  await assertFails(setDoc(doc(alice, "worlds/world-integration/tiles/tile-002"), { stage: 3 }));
+  await assertFails(setDoc(doc(alice, "worlds/world-integration"), { seeds: 999 }));
+  await assertFails(getDoc(doc(alice, "worlds/world-integration/privateTiles/tile-002")));
+  await assertFails(getDoc(doc(bob, "users/alice/seeds/world-integration_tile-002")));
+  await assertFails(getDoc(doc(env.unauthenticatedContext().firestore(), "worlds/world-integration/tiles/tile-002")));
+  const messages = await assertSucceeds(getDocs(query(collectionGroup(alice, "messages"), where("scope", "==", "garden"), where("worldId", "==", "world-integration"))));
+  assert.equal(messages.size, 2);
+  assert.equal("authorUid" in messages.docs[0].data(), false);
+  await assert.rejects(executeCommand(db, actor("carol"), command("deleteMessage", "tile-002", { messageId: first.requestId })));
+  await executeCommand(db, actor("bob"), command("deleteMessage", "tile-002", { messageId: first.requestId }));
+  assert.equal((await db.doc("worlds/world-integration/tiles/tile-002").get()).get("stage"), 3);
+  assert.equal((await db.doc(`worlds/world-integration/tiles/tile-002/messages/${first.requestId}`).get()).exists, false);
+  await executeCommand(db, actor("alice"), command("deleteSeed", "tile-002"));
+  assert.equal((await db.doc("worlds/world-integration/tiles/tile-002").get()).get("stage"), 0);
+  assert.equal((await db.collection("worlds/world-integration/tiles/tile-002/messages").get()).size, 0);
+  assert.equal((await db.doc("worlds/world-integration").get()).get("words"), 0);
+  assert.equal((await db.doc("worlds/world-integration").get()).get("flowers"), 0);
+});
+test("report submission, administrator authorization, hide/restore, and owner deletion of hidden content", async () => {
+  await executeCommand(db, actor("alice"), command("seed", "tile-003", { text: "確認する投稿" }));
+  const report = command("report", "tile-003", { targetType: "seed", reason: "迷惑な投稿・その他" });
+  await executeCommand(db, actor("bob"), report);
+  await assertFails(getDocs(query(collectionGroup(env.authenticatedContext("bob").firestore(), "reports"))));
+  await assert.rejects(executeCommand(db, actor("bob"), command("moderate", "tile-003", { targetType: "seed", hidden: true })));
+  await executeCommand(db, actor("moderator", true), command("moderate", "tile-003", { targetType: "seed", hidden: true }));
+  assert.equal((await db.doc("worlds/world-integration/tiles/tile-003").get()).get("answer"), "");
+  await assert.rejects(executeCommand(db, actor("carol"), command("seed", "tile-003", { text: "非表示の上書き" })));
+  await executeCommand(db, actor("moderator", true), command("moderate", "tile-003", { targetType: "seed", hidden: false }));
+  assert.equal((await db.doc("worlds/world-integration/tiles/tile-003").get()).get("answer"), "確認する投稿");
+  await executeCommand(db, actor("moderator", true), command("moderate", "tile-003", { targetType: "seed", hidden: true }));
+  await executeCommand(db, actor("alice"), command("deleteSeed", "tile-003"));
+  assert.equal((await db.doc("worlds/world-integration/privateTiles/tile-003").get()).get("answer"), "");
+});
+test("rate limits, input checks and attempts to forge a UID or stage are rejected", async () => {
+  process.env.EMULATOR_POST_COOLDOWN_MS = "15000";
+  await executeCommand(db, actor("limited"), command("seed", "tile-004", { text: "ひとつめ" }));
+  await assert.rejects(executeCommand(db, actor("limited"), command("seed", "tile-005", { text: "連投" })), /少し時間/);
+  await assert.rejects(executeCommand(db, actor("forged"), { ...command("seed", "tile-005", { text: "偽装" }), authorUid: "alice", stage: 3 }));
+  await assert.rejects(executeCommand(db, actor("forged"), command("seed", "tile-005", { text: " \n " })));
+  await assert.rejects(executeCommand(db, actor("forged"), command("seed", "tile-005", { text: "あ".repeat(501) })));
+  process.env.EMULATOR_POST_COOLDOWN_MS = "0";
+});
+
+test("hidden messages and thanks can be restored or removed by their original owners", async () => {
+  await executeCommand(db, actor("alice"), command("seed", "tile-006", { text: "育てたい思い" }));
+  const message = command("message", "tile-006", { text: "そっと応援します" });
+  await executeCommand(db, actor("bob"), message);
+  await executeCommand(db, actor("alice"), command("thanks", "tile-006", { messageId: message.requestId, text: "ありがとう" }));
+  await executeCommand(db, actor("moderator", true), command("moderate", "tile-006", { targetType: "thanks", messageId: message.requestId, hidden: true }));
+  const publicRef = db.doc(`worlds/world-integration/tiles/tile-006/messages/${message.requestId}`);
+  assert.equal((await publicRef.get()).get("thanksText"), undefined);
+  await executeCommand(db, actor("moderator", true), command("moderate", "tile-006", { targetType: "thanks", messageId: message.requestId, hidden: false }));
+  assert.equal((await publicRef.get()).get("thanksText"), "ありがとう");
+  await executeCommand(db, actor("alice"), command("deleteThanks", "tile-006", { messageId: message.requestId }));
+  assert.equal((await publicRef.get()).get("thanksText"), undefined);
+  await executeCommand(db, actor("moderator", true), command("moderate", "tile-006", { targetType: "message", messageId: message.requestId, hidden: true }));
+  assert.equal((await publicRef.get()).exists, false);
+  await executeCommand(db, actor("bob"), command("deleteMessage", "tile-006", { messageId: message.requestId }));
+  assert.equal((await db.doc("worlds/world-integration/tiles/tile-006").get()).get("stage"), 3);
+});
+
+test("archived lands reject new seeds while allowing encouragement, thanks and deletion", async () => {
+  await db.doc("worlds/world-integration").update({ status: "archived" });
+  await assert.rejects(executeCommand(db, actor("alice"), command("seed", "tile-007", { text: "新しい種" })), /種まきは終了/);
+  await executeCommand(db, actor("bob"), command("message", "tile-004", { text: "これからも応援します" }));
+  const canonical = (await db.doc("worlds/world-integration/privateTiles/tile-004").get()).data()!;
+  await executeCommand(db, actor("limited"), command("thanks", "tile-004", { messageId: canonical.messages[0].id, text: "ありがとう" }));
+  await executeCommand(db, actor("limited"), command("deleteSeed", "tile-004"));
+  await assert.rejects(initializeWorld("world-integration"), /すでに存在/);
+});

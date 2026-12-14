@@ -1,0 +1,38 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function signedIn() { return request.auth != null; }
+    function owner(uid) { return signedIn() && request.auth.uid == uid; }
+    match /worlds/{worldId} {
+      allow read: if signedIn();
+      allow write: if false;
+      match /tiles/{tileId} {
+        allow read: if signedIn();
+        allow write: if false;
+      }
+    }
+    // Collection-group reads require a scope filter. All these documents are
+    // public projections produced by the server and contain no internal UIDs.
+    match /{path=**}/messages/{messageId} {
+      allow read: if signedIn() && resource.data.scope == 'garden';
+      allow write: if false;
+    }
+    match /users/{uid} {
+      allow read: if owner(uid);
+      allow write: if false;
+      match /notifications/{notificationId} {
+        allow read: if owner(uid);
+        allow write: if false;
+      }
+      match /seeds/{seedId} {
+        allow read: if owner(uid);
+        allow write: if false;
+      }
+      match /sentMessages/{messageId} {
+        allow read: if owner(uid);
+        allow write: if false;
+      }
+    }
+    match /{document=**} { allow read, write: if false; }
+  }
+}
